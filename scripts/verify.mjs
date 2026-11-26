@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import net from 'node:net';
 import { createRevisionGuard } from '../public/rev-guard.js';
+import { CameraRecorder, createRecordingHub, formatTimestamp } from '../public/recorder.js';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -203,8 +204,122 @@ async function openSSE(base) {
   };
 }
 
-async function main() {
-  const port = await getFreePort();
+// ---------- 机位字幕记录：纯逻辑单测（可控时钟） ----------
+
+function checkVttFormat() {
+  check('时码格式 HH:MM:SS.mmm', formatTimestamp(3723456) === '01:02:03.456', formatTimestamp(3723456));
+  const r = new CameraRecorder('cam1', { now: () => 0 });
+  r.setDisplay({ zh: '甲', en: 'A' });
+  r.start();
+  check('空记录也输出合法 WEBVTT 头', r.toVtt('both').startsWith('WEBVTT\n'));
+}
+
+function checkRecordingRules() {
+  // t=0：开录时屏上显示「一」
+  let t = 1000;
+  const now = () => t;
+  const r = new CameraRecorder('cam1', { now });
+  r.setDisplay({ zh: '一', en: 'One' });
+  r.start();
+  check('开录从屏上当时显示的台词记起（0ms 起段）',
+    r.segments.length === 1 && r.segments[0].start === 0 && r.segments[0].zh === '一');
+
+  t = 3000;
+  r.setDisplay({ zh: '二', en: 'Two' });
+  check('投影换句后收段并开新段', r.segments.length === 2 && r.segments[0].end === 2000);
+
+  t = 5000;
+  r.pause();
+  const pausedMs = r.timeMs;
+  check('暂停时本机位时码停在 4000ms', pausedMs === 4000, `t=${pausedMs}`);
+  // 暂停期间投影照常换句，本机位不记录
+  r.setDisplay({ zh: '三', en: 'Three' });
+  t = 8000;
+  r.setDisplay({ zh: '四', en: 'Four' });
+  check('暂停期间屏上变化不写入本机位', r.segments.length === 2);
+  check('暂停时码不随墙钟前进', r.timeMs === pausedMs);
+
+  r.resume(); // 继续：从「四」记起，暂停的 3000ms 被扣除
+  check('继续从屏上当时句（第四句）开新段',
+    r.segments.length === 3 && r.segments[2].zh === '四' && r.segments[2].start === 4000,
+    `segs=${r.segments.length}, start=${r.segments[2]?.start}`);
+  check('暂停的 3000ms 已从时码扣除（继续时仍是 4000ms）', r.timeMs === 4000, `t=${r.timeMs}`);
+
+  // 相邻同文字合并：重播同一句
+  t = 9000;
+  r.setDisplay({ zh: '四', en: 'Four' });
+  check('相邻且中英文字相同的段合并（不新增条目）', r.segments.length === 3 && r.segments[2].end === null);
+
+  // 待命：只计时不写字幕
+  t = 10000;
+  r.setDisplay(null);
+  check('待命画面收束当前段但不开新段', r.segments.length === 3 && r.segments[2].end === 6000,
+    `end=${r.segments[2]?.end}`);
+  t = 12000;
+  check('待命期间时码继续走', r.timeMs === 8000, `t=${r.timeMs}`);
+
+  // 待命后再次出现同一句：不跨越待命合并
+  t = 13000;
+  r.setDisplay({ zh: '四', en: 'Four' });
+  check('待命打断相邻合并（重新开段）', r.segments.length === 4);
+
+  // 掉线期间（投影页不喂新值）原句继续计时；重连直接喂新句、跳过的不补录
+  const beforeOffline = r.segments.length;
+  t = 15000; // 掉线开始，没有 setDisplay 调用
+  t = 18000; // 重连后屏上已是「六」
+  r.setDisplay({ zh: '六', en: 'Six' });
+  check('掉线期间原句继续计时（该段延长到重连那一瞬，跳过的句子不补录）',
+    r.segments.length === beforeOffline + 1 && !r.segments.some((s) => s.zh === '五'),
+    `segs=${r.segments.length}`);
+  check('掉线期间时码照计', r.timeMs === 14000, `t=${r.timeMs}`);
+  check('重连后从当前句续记', r.segments.at(-1).zh === '六');
+  check('第四段止于重连那一瞬', r.segments.at(-2).end === 14000, `end=${r.segments.at(-2).end}`);
+
+  // 中英任意一处不同就不合并
+  const enOnly = new CameraRecorder('cam1', { now: () => 0 });
+  enOnly.setDisplay({ zh: '同', en: 'A' });
+  enOnly.start();
+  enOnly.setDisplay({ zh: '同', en: 'B' });
+  check('中文相同但英文不同 → 不合并', enOnly.segments.length === 2);
+
+  // 结束：定格、可下载、未闭合段收尾
+  t = 20000;
+  r.end();
+  const snap = r.snapshot();
+  check('结束后状态 ended 且可下载', snap.status === 'ended' && snap.canDownload === true);
+  check('结束后时码定格（不再随墙钟增长）', r.timeMs === 16000, `t=${r.timeMs}`);
+  check('结束后末尾段已闭合', snap.hasOpenSegment === false && snap.segments.at(-1).end === 16000);
+  const vtt = r.toVtt('both');
+  check('中英 WebVTT 每条含中文与英文两行',
+    vtt.split(/\n\n/).filter((b) => b.includes('-->')).every((b) => {
+      const body = b.split('\n').slice(2).filter(Boolean);
+      return body.length === 2;
+    }));
+  check('中文单语 WebVTT 每条仅一行', r.toVtt('zh').split(/\n\n/).filter((b) => b.includes('-->'))
+    .every((b) => b.split('\n').slice(2).filter(Boolean).length === 1));
+  check('WebVTT 时间戳与机位时码一致（末条止于 00:00:16.000）',
+    vtt.includes('00:00:16.000') && vtt.includes('00:00:00.000'));
+
+  // 独立机位：一台暂停 / 结束不影响另一台
+  const clock = { t: 0 };
+  const hub = createRecordingHub({ now: () => clock.t, cameraIds: ['cam1', 'cam2'] });
+  hub.setDisplay({ zh: '一', en: 'One' });
+  hub.start('cam1');
+  clock.t = 2000;
+  hub.start('cam2'); // 错开开录
+  clock.t = 6000;
+  hub.pause('cam1');
+  check('两机位各自计零（错开开录后 cam2 时码少 2s）',
+    hub.snapshot('cam1').timeMs === 6000 && hub.snapshot('cam2').timeMs === 4000,
+    `cam1=${hub.snapshot('cam1').timeMs}, cam2=${hub.snapshot('cam2').timeMs}`);
+  hub.end('cam1');
+  check('cam1 结束后 cam2 仍记录中', hub.snapshot('cam2').status === 'recording');
+  clock.t = 9000;
+  hub.end('cam2');
+  check('cam2 结束可独立导出', hub.snapshot('cam2').status === 'ended' && hub.vtt('cam2').startsWith('WEBVTT'));
+}
+
+async function main() {  const port = await getFreePort();
   const base = `http://127.0.0.1:${port}`;
   const dir = mkdtempSync(join(tmpdir(), 'subtitle-verify-'));
   const dataFile = join(dir, 'state.json');
@@ -220,6 +335,8 @@ async function main() {
       ['/projection', 'projection.js'],
       ['/script', 'script.js'],
       ['/demo', 'demo.js'],
+      ['/projection.js', 'createRecordingHub'],
+      ['/recorder.js', 'CameraRecorder'],
       ['/styles.css', '--gold'],
       ['/console.js', 'postCommand'],
       ['/rev-guard.js', 'createRevisionGuard'],
@@ -368,6 +485,10 @@ async function main() {
     check('迟到 rev=1 被拒绝', guard.accept(1) === false);
     check('更旧的 rev=-999 被拒绝', guard.accept(-999) === false);
     check('累计拦截 2 条且 appliedRevision 不倒退', guard.ignoredCount === 2 && guard.appliedRevision === 2);
+
+    console.log('\n— 机位字幕记录（注入时钟，逐条核对需求） —');
+    checkVttFormat();
+    checkRecordingRules();
 
     console.log('\n— 重启服务：幂等结果与状态持久化 —');
     await stopServer(child, base);

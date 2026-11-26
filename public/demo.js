@@ -102,6 +102,8 @@ async function runDemo() {
   let pass = 0;
   let fail = 0;
   let baseRev = 1; // /api/reset 之后的 revision（reset 也保持版本号全局单调）
+  const stamp = Date.now().toString(36); // 每次运行用独立指令号，重跑不被幂等回放干扰
+  const cid = (name) => `demo-${stamp}-${name}`;
 
   function check(name, condition, detail = '') {
     if (condition) {
@@ -144,7 +146,7 @@ async function runDemo() {
       const r = await call('POST', '/api/takeover', { console: 'A' });
       check('A 处于当班', r.status === 200 && r.body.activeConsole === 'A');
       const c = await call('POST', '/api/command', {
-        commandId: 'demo-next-1', console: 'A', epoch: 1, action: 'next',
+        commandId: cid('next-1'), console: 'A', epoch: 1, action: 'next',
       });
       check('next demo-next-1 → 200 且到第 2 句',
         c.status === 200 && c.body.currentIndex === 1,
@@ -153,7 +155,7 @@ async function runDemo() {
     });
 
     await step(2, '模拟切句回执丢失：同一指令号重发，必须是原结果且不多切', async () => {
-      const payload = { commandId: 'demo-lost-1', console: 'A', epoch: 1, action: 'next' };
+      const payload = { commandId: cid('lost-1'), console: 'A', epoch: 1, action: 'next' };
       const first = await call('POST', '/api/command', payload);
       check(`首次发送生效 → 第 3 句 / rev=${baseRev + 2}`,
         first.status === 200 && first.body.currentIndex === 2 && first.body.revision === baseRev + 2,
@@ -196,7 +198,7 @@ async function runDemo() {
 
     await step(4, 'A 台一条“未生效的在途指令”落地 → 永久作废（409）', async () => {
       // 该指令在 A 当班时备好（epoch=1），落地时 B 已当班
-      const payload = { commandId: 'demo-void-1', console: 'A', epoch: 1, action: 'next' };
+      const payload = { commandId: cid('void-1'), console: 'A', epoch: 1, action: 'next' };
       const r = await call('POST', '/api/command', payload);
       check('旧控台指令 → 409 且 voided=true',
         r.status === 409 && r.body.voided === true,
@@ -212,14 +214,14 @@ async function runDemo() {
       check('A 再次接班 → epoch=3', t.body.epoch === 3, `epoch=${t.body?.epoch}`);
 
       const retry = await call('POST', '/api/command', {
-        commandId: 'demo-void-1', console: 'A', epoch: 1, action: 'next',
+        commandId: cid('void-1'), console: 'A', epoch: 1, action: 'next',
       });
       check('重发已作废指令 → 回放同一 409 结果',
         retry.status === 409 && retry.replay === true && retry.body.code === 'NOT_ON_DUTY',
         `status=${retry.status}, replay=${retry.replay}, code=${retry.body?.code}`);
 
       const freshStale = await call('POST', '/api/command', {
-        commandId: 'demo-void-2', console: 'A', epoch: 1, action: 'next',
+        commandId: cid('void-2'), console: 'A', epoch: 1, action: 'next',
       });
       check('从未到过服务端的旧任期指令 → STALE_EPOCH 409',
         freshStale.status === 409 && freshStale.body.code === 'STALE_EPOCH',
@@ -250,7 +252,7 @@ async function runDemo() {
         `applied=${dbgReconnect.appliedRevision}, server=${sBefore.revision}`);
 
       const next = await call('POST', '/api/command', {
-        commandId: 'demo-after-takeover', console: 'A', epoch: 3, action: 'next',
+        commandId: cid('after-takeover'), console: 'A', epoch: 3, action: 'next',
       });
       check('新任期内合法切句 → 200 且推进到第 4 句',
         next.status === 200 && next.body.currentIndex === 3,
@@ -284,6 +286,211 @@ async function runDemo() {
 }
 
 btnRun.addEventListener('click', runDemo);
+
+// ---------- 字幕记录演示：两机位错开开录、暂停，并在结束后下载 WebVTT ----------
+
+function recWindow() {
+  return projectionWindow();
+}
+
+async function waitForRecHook(timeout = 5000) {
+  const start = Date.now();
+  while (Date.now() - start < timeout) {
+    try {
+      const rec = recWindow().__recording;
+      if (rec && typeof rec.start === 'function') return rec;
+    } catch {
+      /* iframe 尚未就绪 */
+    }
+    await sleep(120);
+  }
+  throw new Error('投影记录钩子未就绪');
+}
+
+function parseVttCues(text) {
+  const cues = [];
+  const blocks = String(text || '').replace(/\r\n/g, '\n').split(/\n\n/);
+  for (const block of blocks) {
+    const lines = block.split('\n');
+    const timing = lines.find((line) => line.includes('-->'));
+    if (!timing) continue;
+    const [rawStart, rawEnd] = timing.split('-->').map((s) => s.trim().split(/\s+/)[0]);
+    const toMs = (stamp) => {
+      const parts = stamp.split(':');
+      const [h, m, sec] = parts.length === 3 ? parts : ['0', ...parts];
+      return (Number(h) * 3600 + Number(m) * 60 + Number(sec.split('.')[0])) * 1000 +
+        Number((sec.split('.')[1] || '0').padEnd(3, '0'));
+    };
+    const body = lines.slice(lines.indexOf(timing) + 1).filter(Boolean);
+    cues.push({ start: toMs(rawStart), end: toMs(rawEnd), startRaw: rawStart, endRaw: rawEnd, lines: body });
+  }
+  return cues;
+}
+
+async function runRecordingDemo() {
+  const btn = document.getElementById('btnRecDemo');
+  const runBtn = document.getElementById('btnRun');
+  btn.disabled = true;
+  runBtn.disabled = true;
+  clearLog();
+  resetSteps();
+  let pass = 0;
+  let fail = 0;
+
+  function check(name, condition, detail = '') {
+    if (condition) {
+      pass += 1;
+      log('ok', `  ✅ ${name}${detail ? ` — ${detail}` : ''}`);
+    } else {
+      fail += 1;
+      log('err', `  ❌ ${name}${detail ? ` — ${detail}` : ''}`);
+    }
+    return !!condition;
+  }
+
+  const t0 = Date.now();
+  const stampLabel = (ms) => `+${((Date.now() - t0) / 1000).toFixed(1)}s`;
+  const note = (text) => log('info', `  ${stampLabel()} ${text}`);
+
+  try {
+    const rec = await waitForRecHook();
+    rec.showPanel?.();
+    await call('POST', '/api/reset');
+    rec.reset(); // 清掉上一次演示留下的记录（投影页重新从当前句开始喂）
+    await sleep(700);
+
+    log('info', '\n【字幕记录】机位 1 先开录');
+    note('机位 1 开录：屏上此刻是第 1 句');
+    rec.start('cam1');
+    await sleep(900);
+
+    log('info', '\n【字幕记录】机位 2 错开 1 秒后才开录');
+    note('机位 2 开录：同样从屏上当时的第 1 句记起');
+    rec.start('cam2');
+    await sleep(1800);
+    const beforePause = rec.snapshot('cam1');
+    check('两机位各自计零、错开开录（cam1 领先 cam2）',
+      beforePause.timeMs > rec.snapshot('cam2').timeMs + 400,
+      `cam1=${beforePause.timeMs}ms, cam2=${rec.snapshot('cam2').timeMs}ms`);
+
+    log('info', '\n【字幕记录】机位 1 暂停；投影照常切句');
+    note('cam1 暂停，紧接着投影切到第 2 句（暂停期间照常播出）');
+    rec.pause('cam1');
+    const pausedAt = rec.snapshot('cam1').timeMs;
+    const c2 = await call('POST', '/api/command', {
+      commandId: `rec-demo-${Date.now().toString(36)}-next`, console: 'A', epoch: 1, action: 'next',
+    });
+    check('投影在 cam1 暂停时照常切到第 2 句', c2.status === 200 && c2.body.currentIndex === 1,
+      `index=${c2.body?.currentIndex}`);
+    const currentBeforeResume = c2.body?.current || (await getState()).current;
+    await sleep(2200);
+    const cam1WhilePaused1 = rec.snapshot('cam1');
+    check('暂停中 cam1 时码冻结（2 秒后仍不动）',
+      cam1WhilePaused1.timeMs === pausedAt && cam1WhilePaused1.status === 'paused',
+      `pausedAt=${pausedAt}, now=${cam1WhilePaused1.timeMs}`);
+    check('暂停中 cam2 照常计时、记录了第 2 句',
+      rec.snapshot('cam2').timeMs > pausedAt && rec.snapshot('cam2').segments.length >= 2,
+      `cam2=${rec.snapshot('cam2').timeMs}ms, segs=${rec.snapshot('cam2').segments.length}`);
+
+    log('info', '\n【字幕记录】机位 1 继续；暂停时长从它的时码扣除');
+    note('cam1 继续：从屏上当时的第 2 句记起，暂停的约 2 秒不计入 cam1 录像时码');
+    const cam2JustBeforeResume = rec.snapshot('cam2').timeMs;
+    rec.resume('cam1');
+    const cam1AtResume = rec.snapshot('cam1').timeMs;
+    check('继续后 cam1 时码仍停在暂停点（暂停时长未计入）',
+      Math.abs(cam1AtResume - pausedAt) < 200,
+      `pauseAt=${pausedAt}ms, now=${cam1AtResume}ms`);
+    check('同一时刻 cam2 比 cam1 多出约一次暂停时长（两机位时码各自独立）',
+      cam2JustBeforeResume - cam1AtResume >= 1000,
+      `cam1=${cam1AtResume}ms, cam2=${cam2JustBeforeResume}ms`);
+    check('继续后 cam1 从第 2 句记起（不是暂停前那句）',
+      rec.snapshot('cam1').segments.some((s) => s.zh === currentBeforeResume?.zh),
+      `最后一段="${rec.snapshot('cam1').segments.at(-1)?.zh}"`);
+
+    await sleep(600);
+    log('info', '\n【字幕记录】相邻且中英文字相同的两段合并');
+    note('重播同一句（goto 同 index）：cam2 的两段应合并，不产生重复字幕条目');
+    const sameIndex = (await getState()).currentIndex;
+    const beforeMerge = rec.snapshot('cam2').segmentCount;
+    await call('POST', '/api/command', {
+      commandId: `rec-demo-${Date.now().toString(36)}-replay`, console: 'A', epoch: 1, action: 'replay', index: sameIndex,
+    });
+    await sleep(600);
+    const afterMerge = rec.snapshot('cam2');
+    check('重播同句不新增字幕段（相邻相同文字合并）',
+      afterMerge.segmentCount === beforeMerge && afterMerge.hasOpenSegment,
+      `before=${beforeMerge}, after=${afterMerge.segmentCount}`);
+
+    log('info', '\n【字幕记录】模拟投影掉线再重连：原句时间照计，跳过的句子不补录');
+    note('cam2 在第 2 句上停住：重连时直接跟到最新屏上句，不在中间补录');
+    const offlineBefore = rec.snapshot('cam2');
+    await projectionWindow().__reconnect();
+    await sleep(1200);
+    const offlineAfter = rec.snapshot('cam2');
+    check('掉线期间原句继续计时（时码在走）',
+      offlineAfter.timeMs > offlineBefore.timeMs,
+      `before=${offlineBefore.timeMs}ms, after=${offlineAfter.timeMs}ms`);
+    check('重连后没有把同一句重复补录',
+      offlineAfter.segmentCount === offlineBefore.segmentCount,
+      `before=${offlineBefore.segmentCount}, after=${offlineAfter.segmentCount}`);
+
+    log('info', '\n【字幕记录】机位 1 结束 → 下载中英 WebVTT；机位 2 照常记录');
+    note('cam1 结束，cam2 继续不受影响');
+    const cam2StatusBeforeEnd = rec.snapshot('cam2').status;
+    rec.end('cam1');
+    const cam1 = rec.snapshot('cam1');
+    check('机位 1 结束后可下载', cam1.status === 'ended' && cam1.canDownload === true);
+    check('机位 1 结束时另一机位仍在记录',
+      cam2StatusBeforeEnd === 'recording' || rec.snapshot('cam2').status === 'recording',
+      `cam2=${rec.snapshot('cam2').status}`);
+
+    const download = rec.prepareDownload('cam1', 'both');
+    check('下载得到 .vtt 文件与 WebVTT 头',
+      !!download && download.filename.endsWith('.vtt') && download.text.startsWith('WEBVTT'),
+      download ? download.filename : '(无下载)');
+    const cues = parseVttCues(download?.text || '');
+    check('中英 WebVTT 每个条目含中文和英文两行',
+      cues.length > 0 && cues.every((cue) => cue.lines.length === 2),
+      `${cues.length} 条`);
+    check('机位 1 的条目从 0 秒开始（从开录时刻计零）',
+      cues[0]?.start === 0, `首条起于 ${cues[0]?.startRaw}`);
+    const vttEnds = cues.map((c) => c.endRaw);
+    check('条目按时间递增、无重叠',
+      cues.every((c, i) => i === 0 || c.start >= cues[i - 1].end),
+      vttEnds.join(','));
+
+    // 机位 2 继续记录，之后再结束并导出
+    await sleep(1200);
+    rec.end('cam2');
+    const cam2Snap = rec.snapshot('cam2');
+    const download2 = rec.prepareDownload('cam2', 'zh');
+    const cues2 = parseVttCues(download2?.text || '');
+    check('机位 2 独立结束并导出中文单语 WebVTT',
+      cam2Snap.status === 'ended' && !!download2 && cues2.every((c) => c.lines.length === 1),
+      `${cues2.length} 条`);
+    check('两机位的 WebVTT 互不覆盖（cam2 时码更长）',
+      (cues2.at(-1)?.end ?? 0) > (cues.at(-1)?.end ?? 0),
+      `cam1=${cues.at(-1)?.endRaw}, cam2=${cues2.at(-1)?.endRaw}`);
+
+    await call('POST', '/api/reset');
+    rec.reset();
+
+    log('muted', '\n────────────────────────────────────────');
+    if (fail === 0) {
+      log('ok', `🎉 字幕记录演示通过：${pass} 项断言，0 项失败。两机位错开开录、暂停扣时、相邻合并、掉线计时、独立结束与下载均符合预期。`);
+    } else {
+      log('err', `⚠ 字幕记录演示：${pass} 项通过，${fail} 项失败，请检查上面的红色记录。`);
+    }
+  } catch (err) {
+    fail += 1;
+    log('err', `❌ 字幕记录演示异常：${err?.message || err}`);
+  } finally {
+    btn.disabled = false;
+    runBtn.disabled = false;
+  }
+}
+
+btnRecDemo.addEventListener('click', runRecordingDemo);
 
 btnReset.addEventListener('click', async () => {
   await call('POST', '/api/reset');

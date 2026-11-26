@@ -13,6 +13,7 @@
     <span class="sub">控台 A · 控台 B · 投影页实时联动（iframe 经父页中继事件，仅 1 条 SSE）</span>
     <div class="spacer"></div>
     <button class="btn primary" id="btnRun" type="button">▶ 自动播放接班剧本</button>
+    <button class="btn" id="btnRecDemo" type="button">🎬 演示错开开录 / 暂停 / 下载</button>
     <button class="btn ghost" id="btnReset" type="button">↺ 重置演示数据</button>
     <a class="btn small ghost" href="/" style="text-decoration:none">返回首页</a>
   </header>
@@ -41,7 +42,7 @@
       </section>
 
       <section class="frame-wrap area-proj">
-        <div class="frame-title">📽️ 投影页<a href="/projection" target="_blank" rel="noopener" style="margin-left:auto">独立窗口 ↗</a></div>
+        <div class="frame-title">📽️ 投影页（左上角「字幕记录」可展开；演示会自动操作两个机位）<a href="/projection" target="_blank" rel="noopener" style="margin-left:auto">独立窗口 ↗</a></div>
         <iframe name="projection" title="投影页" src="/projection?embed=1&relay=1"></iframe>
       </section>
 
@@ -53,7 +54,8 @@
 
     <p class="footer-note">
       也可以纯手动演示：在 A 台点「切下一句」→ 在 A 台用「准备 3 秒后发送的下一句」并立刻到 B 台点接班 →
-      观察旧指令作废、投影不动 → A 台重新接班并「重发上一条指令」→ 仍是同一份作废结果。
+      观察旧指令作废、投影不动 → A 台重新接班并「重发上一条指令」→ 仍是同一份作废结果。<br />
+      字幕记录演示：点右上角「🎬 演示错开开录 / 暂停 / 下载」，投影页左上角面板会展开并自动演示两台机位错开开录、暂停扣时、相邻合并与结束下载。
     </p>
   </main>
 

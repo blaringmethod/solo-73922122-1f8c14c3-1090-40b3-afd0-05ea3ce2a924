@@ -9,6 +9,7 @@ import net from 'node:net';
 import { webcrypto } from 'node:crypto';
 import { JSDOM } from 'jsdom';
 import { build } from 'esbuild';
+import { createRecordingHub } from '../public/recorder.js';
 
 const WORKSPACE = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const PUB = join(WORKSPACE, 'public');
@@ -25,6 +26,18 @@ function check(name, cond, extra = '') {
   }
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** 从 WebVTT 文本粗略解析 cue（测试用）。 */
+function parseVtt(text) {
+  const cues = [];
+  for (const block of String(text || '').replace(/\r\n/g, '\n').split(/\n\n/)) {
+    const lines = block.split('\n');
+    const timing = lines.find((line) => line.includes('-->'));
+    if (!timing) continue;
+    cues.push({ timing, lines: lines.slice(lines.indexOf(timing) + 1).filter(Boolean) });
+  }
+  return cues;
+}
 
 process.on('unhandledRejection', (err) => {
   console.error('\x1b[33m[harness] unhandledRejection:\x1b[0m', err?.stack || err);
@@ -213,6 +226,99 @@ async function main() {
     check('重连再同步后 revision 等于服务端', dbg.appliedRevision === st.revision);
     check('重连后文字仍是当前句', dbg.shownZh === st.current.zh);
 
+    console.log('\n— 投影页：机位字幕记录面板（开录 / 暂停 / 继续 / 结束 / 下载） —');
+    check('投影页渲染两个机位卡片', pd.querySelectorAll('.rec-cam').length === 2,
+      `cards=${pd.querySelectorAll('.rec-cam').length}`);
+    const recApi = domP.window.__recording;
+    check('机位初始为未开录', recApi.snapshot('cam1')?.status === 'idle');
+
+    // 通过页面按钮真实点击开录（事件委托到 __recording）
+    pd.querySelector('[data-cam="cam1"] [data-act="start"]').click();
+    await sleep(150);
+    check('点击开录后 cam1 记录中', recApi.snapshot('cam1').status === 'recording');
+    check('开录即从屏上当前句记起（已有 1 段且未闭合）',
+      recApi.snapshot('cam1').segmentCount === 1 && recApi.snapshot('cam1').hasOpenSegment);
+    check('cam2 仍为未开录（机位独立）', recApi.snapshot('cam2').status === 'idle');
+
+    // 投影切句：记录跟随上屏
+    await api(base, 'POST', '/api/command', { commandId: 'ui-rec-next', console: 'A', epoch: 3, action: 'next' });
+    st = (await api(base, 'GET', '/api/state')).body;
+    relay(domP, 'state', st);
+    await sleep(200);
+    const cam1AfterSwitch = recApi.snapshot('cam1');
+    check('切句后 cam1 增加一段且内容为新句',
+      cam1AfterSwitch.segmentCount === 2 &&
+      cam1AfterSwitch.segments.at(-1).zh === st.current.zh,
+      `segs=${cam1AfterSwitch.segmentCount}`);
+
+    // 迟到旧消息被守卫拦截时，也不得写进字幕记录
+    const beforeLate = recApi.snapshot('cam1');
+    const lateDuringRec = domP.window.__injectLate();
+    check('录制中注入迟到旧消息 → 仍被拦截', lateDuringRec.accepted === false);
+    check('被拦截的旧消息没有写进字幕记录',
+      recApi.snapshot('cam1').segmentCount === beforeLate.segmentCount &&
+      recApi.snapshot('cam1').segments.every((s) => !s.zh.includes('迟到旧消息')),
+      `segs=${recApi.snapshot('cam1').segmentCount}`);
+
+    // 暂停：时码冻结，投影照常切句
+    pd.querySelector('[data-cam="cam1"] [data-act="pause"]').click();
+    await sleep(120);
+    const pausedSnap = recApi.snapshot('cam1');
+    check('点击暂停后 cam1 状态为 paused', pausedSnap.status === 'paused');
+    const timeAtPause = pausedSnap.timeMs;
+    await api(base, 'POST', '/api/command', { commandId: 'ui-rec-next-2', console: 'A', epoch: 3, action: 'next' });
+    st = (await api(base, 'GET', '/api/state')).body;
+    relay(domP, 'state', st);
+    await sleep(700);
+    check('暂停期间 cam1 时码冻结', recApi.snapshot('cam1').timeMs === timeAtPause,
+      `${recApi.snapshot('cam1').timeMs} vs ${timeAtPause}`);
+    check('暂停期间新增的屏上句不写入 cam1',
+      recApi.snapshot('cam1').segmentCount === 2,
+      `segs=${recApi.snapshot('cam1').segmentCount}`);
+    // 继续：从屏上当时句记起，暂停时长被扣除
+    await sleep(900);
+    pd.querySelector('[data-cam="cam1"] [data-act="resume"]').click();
+    await sleep(120);
+    const resumed = recApi.snapshot('cam1');
+    check('继续后 cam1 重新记录中', resumed.status === 'recording');
+    check('继续时从屏上当时句开新段', resumed.segmentCount === 3 &&
+      resumed.segments.at(-1).zh === st.current.zh, `segs=${resumed.segmentCount}`);
+    check('暂停约 1.7s 已从 cam1 时码扣除（时码仍接近暂停点）',
+      Math.abs(resumed.timeMs - timeAtPause) < 400,
+      `now=${resumed.timeMs}, pauseAt=${timeAtPause}`);
+
+    // 待命画面：只计时不写字幕（构造 revision 仅 +1 的待命快照，随后用真实状态补齐版本）
+    const idleBefore = recApi.snapshot('cam1');
+    const standbyState = { ...st, revision: st.revision + 1, cueNonce: st.cueNonce + 1, current: null, currentIndex: -1 };
+    relay(domP, 'state', standbyState);
+    await sleep(700);
+    const idleAfter = recApi.snapshot('cam1');
+    check('待命画面不新增字幕段',
+      idleAfter.segmentCount === idleBefore.segmentCount,
+      `before=${idleBefore.segmentCount}, after=${idleAfter.segmentCount}`);
+    check('待命期间时码继续走', idleAfter.timeMs > idleBefore.timeMs,
+      `${idleBefore.timeMs} → ${idleAfter.timeMs}`);
+
+    // 恢复有字画面（真实切句，服务端版本正好与待命快照相同，守卫允许同版本），结束并下载 WebVTT
+    await api(base, 'POST', '/api/command', { commandId: 'ui-rec-after-standby', console: 'A', epoch: 3, action: 'next' });
+    st = (await api(base, 'GET', '/api/state')).body;
+    relay(domP, 'state', st);
+    await sleep(200);
+    check('离开待命后投影恢复显示字幕', pd.getElementById('cueZh').textContent === st.current.zh);
+    pd.querySelector('[data-cam="cam1"] [data-act="end"]').click();
+    await sleep(150);
+    const ended = recApi.snapshot('cam1');
+    check('结束后面板出现下载按钮', ended.status === 'ended' &&
+      pd.querySelector('[data-cam="cam1"] [data-role="download"]').hidden === false);
+    const vtt = recApi.vtt('cam1', 'both');
+    check('WebVTT 以 WEBVTT 开头且含中英两行', vtt.startsWith('WEBVTT') && parseVtt(vtt).every((c) => c.lines.length === 2));
+    const dl = recApi.prepareDownload('cam1', 'both');
+    check('下载链接文件名与内容就绪',
+      dl && dl.filename === 'subtitles-cam1-zh-en.vtt' && dl.text.startsWith('WEBVTT'),
+      dl?.filename);
+    check('cam2 未受影响仍可独立开录', recApi.snapshot('cam2').status === 'idle');
+    recApi.reset();
+
     // 重置保持 revision 单调递增：长生命周期投影必须接受重置快照
     const revBeforeReset = domP.window.__getDebug().appliedRevision;
     const resetBody = (await api(base, 'POST', '/api/reset')).body;
@@ -293,6 +399,8 @@ async function main() {
       // 在投影 iframe 上安装与 projection.js 行为一致的守卫桩，并接收父页中继
       const pwin = dd.querySelector('iframe[name="projection"]').contentWindow;
       const fakeGuard = { applied: 0, ignored: 0, zh: '', revRun: 0 };
+      // 与 public/recorder.js 相同语义的记录器，供 /demo 的「字幕记录演示」剧本使用（jsdom 无真实 iframe 文档）。
+      const fakeRec = createRecordingHub({ cameraIds: ['cam1', 'cam2'] });
       pwin.addEventListener('message', (e) => {
         const m = e.data;
         if (!m || m.source !== 'subtitle-demo-relay') return;
@@ -301,9 +409,35 @@ async function main() {
           if (s && Number.isInteger(s.revision) && s.revision >= fakeGuard.applied) {
             fakeGuard.applied = s.revision;
             fakeGuard.zh = s.current?.zh || '';
+            fakeRec.setDisplay(s.current ? { zh: s.current.zh || '', en: s.current.en || '' } : null);
           }
         }
       });
+      pwin.__recording = {
+        start: (id) => fakeRec.start(id),
+        pause: (id) => fakeRec.pause(id),
+        resume: (id) => fakeRec.resume(id),
+        end: (id) => fakeRec.end(id),
+        snapshot: (id) => fakeRec.snapshot(id),
+        snapshots: () => fakeRec.snapshots(),
+        vtt: (id, lang) => fakeRec.vtt(id, lang),
+        reset(id) {
+          if (id === undefined || id === null) {
+            for (const cam of fakeRec.cameraIds) fakeRec.reset(cam);
+          } else {
+            fakeRec.reset(id);
+          }
+          fakeRec.setDisplay(fakeGuard.zh ? { zh: fakeGuard.zh, en: '' } : null);
+          return fakeRec.snapshots();
+        },
+        /* eslint-disable no-unused-vars */
+        prepareDownload(id, lang = 'both') {
+          const text = fakeRec.vtt(id, lang);
+          return { filename: `subtitles-${id}-${lang}.vtt`, href: 'blob:mock', text };
+        },
+        showPanel: () => true,
+        /* eslint-enable no-unused-vars */
+      };
       pwin.__getDebug = () => ({
         appliedRevision: fakeGuard.applied,
         ignoredCount: fakeGuard.ignored,
@@ -333,6 +467,20 @@ async function main() {
       check('自动剧本报告全部通过', logText.includes('全部通过'), failLines.join(' | ').slice(0, 300));
       check('自动剧本没有红色失败行', failLines.length === 0, `${failLines.length} 行: ${failLines[0] || ''}`);
       check('运行结束后按钮恢复可用', dd.getElementById('btnRun').disabled === false);
+
+      console.log('\n— 真实执行 /demo 字幕记录演示 runRecordingDemo()（约 9 秒） —');
+      dd.getElementById('btnRecDemo').click();
+      const recDeadline = Date.now() + 25000;
+      while (Date.now() < recDeadline) {
+        await sleep(300);
+        logText = dd.getElementById('logBody').textContent;
+        if (logText.includes('字幕记录演示通过') || logText.includes('字幕记录演示：')) break;
+      }
+      logText = dd.getElementById('logBody').textContent;
+      const recFailLines = [...dd.querySelectorAll('.log-line.err')].map((n) => n.textContent);
+      check('字幕记录演示报告全部通过', logText.includes('字幕记录演示通过'), recFailLines.join(' | ').slice(0, 300));
+      check('字幕记录演示没有红色失败行', recFailLines.length === 0, `${recFailLines.length} 行: ${recFailLines[0] || ''}`);
+      check('字幕记录演示结束后按钮恢复', dd.getElementById('btnRecDemo').disabled === false);
     }
     domD.window.close();
   } catch (err) {

@@ -273,7 +273,58 @@ a:hover { text-decoration: underline; }
 .proj-tools { position: fixed; right: 18px; bottom: 16px; display: flex; gap: 8px; z-index: 30; opacity: .35; transition: opacity .2s; }
 .proj-tools:hover { opacity: 1; }
 .proj-tools .btn { font-size: 12px; padding: 7px 12px; }
-.projection-body.clean .proj-hud, .projection-body.clean .proj-tools { display: none; }
+.projection-body.clean .proj-hud, .projection-body.clean .proj-tools, .projection-body.clean .rec-panel { display: none; }
+
+/* ---------- 投影页：机位字幕记录 ---------- */
+
+.rec-panel {
+  position: fixed; top: 62px; left: 18px; z-index: 31; width: 340px;
+  background: rgba(14, 17, 23, 0.86); border: 1px solid #232c3d; border-radius: 14px;
+  backdrop-filter: blur(10px); box-shadow: var(--shadow); overflow: hidden;
+  transition: width .2s;
+}
+.rec-panel.collapsed { width: 208px; }
+.rec-panel.collapsed .rec-cams,
+.rec-panel.collapsed .rec-tip { display: none; }
+.rec-head {
+  display: flex; align-items: center; gap: 8px; padding: 9px 12px;
+  font-size: 12.5px; font-weight: 700; color: var(--text-dim);
+  border-bottom: 1px solid #232c3d; background: #141a25;
+}
+.rec-panel.collapsed .rec-head { border-bottom: none; }
+.rec-head > span:first-child { color: var(--gold); white-space: nowrap; }
+.rec-head .rec-tip { flex: 1; font-weight: 500; color: var(--text-faint); font-size: 11.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.rec-head .btn { margin-left: auto; }
+
+.rec-cams { padding: 10px 12px 12px; display: grid; gap: 10px; }
+.rec-cam {
+  border: 1px solid #2b3547; border-radius: 10px; padding: 10px 11px; background: #10151e;
+}
+.rec-cam[data-status="recording"] { border-color: #6e3434; box-shadow: inset 3px 0 0 var(--red); }
+.rec-cam[data-status="paused"] { border-color: #6b5320; box-shadow: inset 3px 0 0 var(--gold); }
+.rec-cam[data-status="ended"] { border-color: #2c6b4c; box-shadow: inset 3px 0 0 var(--green); }
+.rec-cam-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.rec-cam-head .cam-name { font-size: 13px; font-weight: 800; color: var(--text); }
+.rec-status { font-size: 11.5px; font-weight: 800; color: var(--text-faint); }
+.rec-cam[data-status="recording"] .rec-status { color: #ff9b9b; animation: blink 1.4s infinite; }
+.rec-cam[data-status="paused"] .rec-status { color: var(--gold); }
+.rec-cam[data-status="ended"] .rec-status { color: var(--green); }
+.rec-time {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 22px; font-weight: 700; letter-spacing: 0.5px; margin: 4px 0 1px;
+  color: var(--text); font-variant-numeric: tabular-nums;
+}
+.rec-cam[data-status="paused"] .rec-time { color: var(--gold); }
+.rec-meta { font-size: 11px; color: var(--text-faint); margin-bottom: 8px; }
+.rec-actions { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; }
+.rec-actions .btn { font-size: 11.5px; padding: 6px 4px; border-radius: 7px; white-space: nowrap; }
+.rec-download { display: flex; flex-wrap: wrap; gap: 5px; margin-top: 6px; }
+.rec-download .btn { font-size: 11px; padding: 5px 8px; text-decoration: none; }
+.rec-note { font-size: 11px; color: var(--text-dim); line-height: 1.55; margin-top: 6px; }
+.rec-note:empty { display: none; }
+@media (max-width: 720px) {
+  .rec-panel { width: min(340px, calc(100vw - 36px)); top: auto; bottom: 56px; }
+}
 
 /* ---------- 台词本页 ---------- */
 
